@@ -17,6 +17,8 @@ http.client._MAXHEADERS = 1000
 
 
 class Qobuz:
+    ALBUMS_PAGE_SIZE = 500  # server-side maximum for artist/get and label/get
+
     def __init__(self, app_id: str, app_secret: str, exception):
         self.api_base = 'https://www.qobuz.com/api.json/0.2/'
         self._app_id = str(app_id)
@@ -381,19 +383,49 @@ class Qobuz:
             'extra': 'albumsFromSameArtist,focusAll',
         }, signed=True)
 
-    def get_artist(self, artist_id: str):
-        return self.api_call('artist/get', params={
-            'artist_id': artist_id,
-            'extra': 'albums,playlists,tracks_appears_on,albums_with_last_release,focusAll',
-            'limit': '1000',
-            'offset': '0',
-        }, signed=True)
+    def _get_with_all_albums(self, epoint: str, id_params: dict, extra: str):
+        """Fetch an artist or label with its complete album list.
 
-    def get_label(self, label_id: str, limit: int = 500, offset: int = 0):
-        """Fetch label metadata and albums."""
-        return self.api_call('label/get', params={
-            'label_id': label_id,
-            'extra': 'albums,focusAll',
-            'limit': str(limit),
-            'offset': str(offset),
-        }, signed=True)
+        Qobuz returns at most ALBUMS_PAGE_SIZE albums per request, whatever limit is
+        asked for, so keep asking until albums.total is covered or a page is empty.
+        The result is the first page with albums.items replaced by the full list.
+        """
+        def fetch(offset, extra):
+            return self.api_call(epoint, params={
+                **id_params,
+                'extra': extra,
+                'limit': str(self.ALBUMS_PAGE_SIZE),
+                'offset': str(offset),
+            }, signed=True)
+
+        result = fetch(0, extra)
+        albums = result.get('albums') or {}
+        items = albums.get('items') or []
+        total = albums.get('total') or 0
+        by_id = {}
+        offset = 0
+        while items:
+            for album in items:
+                by_id.setdefault(str(album['id']), album)
+            offset += len(items)
+            if offset >= total:
+                break
+            # The other extras are already in the first page
+            items = (fetch(offset, 'albums').get('albums') or {}).get('items') or []
+
+        if by_id:
+            albums['items'] = list(by_id.values())
+        if len(by_id) < total:
+            print(f"Qobuz: WARNING - incomplete album list for {result.get('name')}: "
+                  f"got {len(by_id)} of {total} albums")
+        return result
+
+    def get_artist(self, artist_id: str):
+        """Fetch artist metadata and all albums."""
+        return self._get_with_all_albums(
+            'artist/get', {'artist_id': artist_id},
+            'albums,playlists,tracks_appears_on,albums_with_last_release,focusAll')
+
+    def get_label(self, label_id: str):
+        """Fetch label metadata and all albums."""
+        return self._get_with_all_albums('label/get', {'label_id': label_id}, 'albums,focusAll')
